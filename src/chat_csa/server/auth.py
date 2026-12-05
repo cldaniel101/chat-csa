@@ -8,9 +8,9 @@ scrypt e as sessões são tokens assinados, com prazo de validade.
 O administrador principal (``env-admin``) é sempre carregado do ambiente com
 ``is_superadmin=True`` e não pode ser removido, desativado ou rebaixado por
 outros usuários nem por si mesmo. Usuários adicionais são persistidos no
-PostgreSQL (``chat_csa_admin_users``) quando ``CHAT_CSA_DATABASE_URL`` está
-configurada e disponível, com fallback seguro em memória em caso de
-indisponibilidade.
+MySQL (``chat_csa_admin_users``) quando as variáveis ``MYSQL_*`` estão
+configuradas e o banco está disponível, com fallback seguro em memória em caso
+de indisponibilidade.
 """
 
 from __future__ import annotations
@@ -121,7 +121,6 @@ def configure_from_env() -> None:
     _primary_user = None
     _fallback_users = []
     _login_failures.clear()
-    db.reset_db_state()
 
     if not username or not password_hash or not secret:
         _config_error = "Autenticação administrativa não configurada."
@@ -194,11 +193,11 @@ def _is_protected_superadmin(user: dict[str, Any]) -> bool:
 
 
 def _is_unique_violation(exc: Exception) -> bool:
-    return type(exc).__name__ == "UniqueViolation" or getattr(exc, "sqlstate", None) == "23505"
+    return bool(exc.args) and exc.args[0] == 1062
 
 
 def list_users() -> list[dict[str, Any]]:
-    """Lista o superusuário principal e os usuários secundários (PostgreSQL ou fallback)."""
+    """Lista o superusuário principal e os usuários secundários (MySQL ou fallback)."""
     _require_config()
     assert _primary_user is not None
 
@@ -225,7 +224,7 @@ def list_users() -> list[dict[str, Any]]:
                 users.append(_sanitize(normalized))
             return users
         except db.DatabaseUnavailableError:
-            logger.warning("Listando usuários em modo fallback (PostgreSQL indisponível).")
+            logger.warning("Listando usuários em modo fallback (MySQL indisponível).")
 
     users.extend(_sanitize(user) for user in _fallback_users)
     return users
@@ -252,7 +251,7 @@ def find_user(username: str) -> dict[str, Any] | None:
                     row = cur.fetchone()
             return _normalize_db_user(dict(row)) if row else None
         except db.DatabaseUnavailableError:
-            logger.warning("Busca de usuário por username em modo fallback (PostgreSQL indisponível).")
+            logger.warning("Busca de usuário por username em modo fallback (MySQL indisponível).")
 
     return next((user for user in _fallback_users if user["username"] == username), None)
 
@@ -278,7 +277,7 @@ def find_user_by_id(uid: str) -> dict[str, Any] | None:
                     row = cur.fetchone()
             return _normalize_db_user(dict(row)) if row else None
         except db.DatabaseUnavailableError:
-            logger.warning("Busca de usuário por id em modo fallback (PostgreSQL indisponível).")
+            logger.warning("Busca de usuário por id em modo fallback (MySQL indisponível).")
 
     return next((user for user in _fallback_users if user["id"] == uid), None)
 
@@ -317,7 +316,7 @@ def create_user(
     is_superadmin: bool = False,
     created_by: str | None = None,
 ) -> dict[str, Any]:
-    """Cria usuário secundário no PostgreSQL (ou fallback em memória)."""
+    """Cria usuário secundário no MySQL (ou fallback em memória)."""
     _require_config()
     if is_superadmin:
         raise HTTPException(
@@ -352,8 +351,7 @@ def create_user(
                             id, username, password_hash, role, is_superadmin,
                             is_active, token_version, created_by
                         )
-                        VALUES (%s, %s, %s, %s, FALSE, TRUE, 1, %s)
-                        RETURNING id, username, password_hash, role, is_superadmin, is_active, token_version
+                        VALUES (%s, %s, %s, %s, 0, 1, 1, %s)
                         """,
                         (
                             user["id"],
@@ -363,10 +361,19 @@ def create_user(
                             created_by,
                         ),
                     )
+                    cur.execute(
+                        """
+                        SELECT id, username, password_hash, role, is_superadmin, is_active, token_version
+                        FROM chat_csa_admin_users
+                        WHERE id = %s
+                        LIMIT 1
+                        """,
+                        (user["id"],),
+                    )
                     row = cur.fetchone()
             return _sanitize(_normalize_db_user(dict(row))) if row else _sanitize(user)
         except db.DatabaseUnavailableError:
-            logger.warning("Criando usuário em modo fallback (PostgreSQL indisponível).")
+            logger.warning("Criando usuário em modo fallback (MySQL indisponível).")
         except Exception as exc:
             if _is_unique_violation(exc):
                 raise HTTPException(status_code=400, detail="Nome de usuário já existe.") from exc
@@ -444,9 +451,8 @@ def update_user(
                             role = %s,
                             is_active = %s,
                             token_version = %s,
-                            updated_at = NOW()
-                        WHERE id = %s AND is_superadmin = FALSE
-                        RETURNING id, username, password_hash, role, is_superadmin, is_active, token_version
+                            updated_at = UTC_TIMESTAMP(6)
+                        WHERE id = %s AND is_superadmin = 0
                         """,
                         (
                             new_username,
@@ -457,12 +463,23 @@ def update_user(
                             uid,
                         ),
                     )
+                    if cur.rowcount == 0:
+                        raise HTTPException(status_code=404, detail="Usuário não encontrado.")
+                    cur.execute(
+                        """
+                        SELECT id, username, password_hash, role, is_superadmin, is_active, token_version
+                        FROM chat_csa_admin_users
+                        WHERE id = %s
+                        LIMIT 1
+                        """,
+                        (uid,),
+                    )
                     row = cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Usuário não encontrado.")
             return _sanitize(_normalize_db_user(dict(row)))
         except db.DatabaseUnavailableError:
-            logger.warning("Atualizando usuário em modo fallback (PostgreSQL indisponível).")
+            logger.warning("Atualizando usuário em modo fallback (MySQL indisponível).")
         except Exception as exc:
             if _is_unique_violation(exc):
                 raise HTTPException(status_code=400, detail="Nome de usuário já existe.") from exc
@@ -508,22 +525,20 @@ def delete_user(uid: str, *, actor_id: str | None = None) -> dict[str, Any]:
                     cur.execute(
                         """
                         DELETE FROM chat_csa_admin_users
-                        WHERE id = %s AND is_superadmin = FALSE
-                        RETURNING id, username, role
+                        WHERE id = %s AND is_superadmin = 0
                         """,
                         (uid,),
                     )
-                    row = cur.fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="Usuário não encontrado.")
+                    if cur.rowcount == 0:
+                        raise HTTPException(status_code=404, detail="Usuário não encontrado.")
             return {
                 "ok": True,
-                "id": str(row["id"]),
-                "username": str(row["username"]),
-                "role": str(row["role"]),
+                "id": str(user["id"]),
+                "username": str(user["username"]),
+                "role": str(user["role"]),
             }
         except db.DatabaseUnavailableError:
-            logger.warning("Removendo usuário em modo fallback (PostgreSQL indisponível).")
+            logger.warning("Removendo usuário em modo fallback (MySQL indisponível).")
 
     fallback_target = next((item for item in _fallback_users if item["id"] == uid), None)
     if not fallback_target:

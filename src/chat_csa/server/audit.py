@@ -1,8 +1,8 @@
-"""Auditoria de ações do painel administrativo (PostgreSQL + fallback seguro).
+"""Auditoria de ações do painel administrativo (MySQL + fallback seguro).
 
 Registra operações críticas — especialmente gestão de usuários, login, upload,
 exclusão e alteração de arquivos da base de conhecimento — vinculadas ao autor
-autenticado. Se o PostgreSQL não estiver configurado ou ficar indisponível, o
+autenticado. Se o MySQL não estiver configurado ou ficar indisponível, o
 registro degrada para buffer em memória + log estruturado sem interromper o painel.
 """
 
@@ -58,6 +58,9 @@ def _sanitize_details(value: Any) -> Any:
 
 def _format_timestamp(value: Any) -> str:
     if isinstance(value, datetime):
+        # DATETIME do MySQL não carrega fuso; a sessão grava e lê esses valores em UTC.
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc).isoformat()
     if isinstance(value, str):
         return value
@@ -137,7 +140,7 @@ def record_audit_event(
     resource_id: str | None = None,
     details: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Persiste um evento de auditoria no PostgreSQL ou no fallback seguro.
+    """Persiste um evento de auditoria no MySQL ou no fallback seguro.
 
     Nunca propaga erro de banco para não interromper a ação principal do painel.
     """
@@ -161,11 +164,10 @@ def record_audit_event(
                             action,
                             resource_type,
                             resource_id,
-                            details
+                            details,
+                            created_at
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
-                        RETURNING id, user_id, username, user_role, action,
-                                  resource_type, resource_id, details, created_at
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, UTC_TIMESTAMP(6))
                         """,
                         (
                             user_id,
@@ -177,12 +179,23 @@ def record_audit_event(
                             json.dumps(safe_details, ensure_ascii=False, default=str),
                         ),
                     )
+                    event_id = cur.lastrowid
+                    cur.execute(
+                        """
+                        SELECT id, user_id, username, user_role, action,
+                               resource_type, resource_id, details, created_at
+                        FROM chat_csa_audit_logs
+                        WHERE id = %s
+                        LIMIT 1
+                        """,
+                        (event_id,),
+                    )
                     row = cur.fetchone()
             if row:
                 return _normalize_row(dict(row))
         except Exception as exc:
             logger.warning(
-                "Falha ao gravar auditoria no PostgreSQL (%s); usando fallback em memória.",
+                "Falha ao gravar auditoria no MySQL (%s); usando fallback em memória.",
                 type(exc).__name__,
             )
 
@@ -205,7 +218,7 @@ def list_audit_events(
     limit: int = 100,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Consulta eventos de auditoria mais recentes (PostgreSQL ou fallback)."""
+    """Consulta eventos de auditoria mais recentes (MySQL ou fallback)."""
     bounded_limit = max(1, min(int(limit), 500))
     bounded_offset = max(0, int(offset))
 
@@ -240,11 +253,11 @@ def list_audit_events(
                     rows = cur.fetchall()
             return {
                 "logs": [_normalize_row(dict(row)) for row in rows],
-                "storage": "postgres",
+                "storage": "mysql",
             }
         except Exception as exc:
             logger.warning(
-                "Falha ao consultar auditoria no PostgreSQL (%s); usando fallback em memória.",
+                "Falha ao consultar auditoria no MySQL (%s); usando fallback em memória.",
                 type(exc).__name__,
             )
 

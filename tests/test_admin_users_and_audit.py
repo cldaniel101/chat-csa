@@ -1,4 +1,4 @@
-"""Testes de gerenciamento de usuários, proteção do superusuário, auditoria e PostgreSQL."""
+"""Testes de gerenciamento de usuários, proteção do superusuário, auditoria e MySQL."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from pymysql.err import OperationalError
 
 from chat_csa.kb import KBSettings, KnowledgeBase, _LocalBackend, reset_kb
 from chat_csa.server import audit as audit_store
@@ -20,15 +21,31 @@ from chat_csa.server.app import create_app
 
 @pytest.fixture(autouse=True)
 def _clean_admin_state(monkeypatch):
-    """Garante isolamento entre testes (sem CHAT_CSA_DATABASE_URL nem logs residuais)."""
-    monkeypatch.delenv("CHAT_CSA_DATABASE_URL", raising=False)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
+    """Garante isolamento entre testes, sem configuração de banco ou logs residuais."""
+    for name in (
+        "MYSQL_HOST",
+        "MYSQL_PORT",
+        "MYSQL_DATABASE",
+        "MYSQL_USER",
+        "MYSQL_PASSWORD",
+        "MYSQL_CONNECT_TIMEOUT",
+        "CHAT_CSA_DATABASE_URL",
+        "DATABASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
     audit_store.clear_fallback_audit_logs()
-    db.reset_db_state()
     yield
     audit_store.clear_fallback_audit_logs()
-    db.reset_db_state()
     reset_kb()
+
+
+def _set_mysql_env(monkeypatch) -> None:
+    """Configura valores fictícios sem depender de credenciais ou rede reais."""
+    monkeypatch.setenv("MYSQL_HOST", "mysql.teste.local")
+    monkeypatch.setenv("MYSQL_PORT", "3306")
+    monkeypatch.setenv("MYSQL_DATABASE", "chat_csa_teste")
+    monkeypatch.setenv("MYSQL_USER", "usuario-teste")
+    monkeypatch.setenv("MYSQL_PASSWORD", "senha-ficticia-de-teste")
 
 
 def _login(client: TestClient, username: str, password: str) -> dict[str, Any]:
@@ -73,26 +90,30 @@ def _setup_local_kb(tmp_path: Path) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Simulador leve de PostgreSQL para validar queries SQL reais e persistência
+# Simulador leve de MySQL para validar queries SQL reais e persistência
 # ---------------------------------------------------------------------------
 
 
 class _FakeUniqueViolation(Exception):
-    sqlstate = "23505"
+    def __init__(self, _message: str = "") -> None:
+        super().__init__(1062, "Duplicate entry for key 'uq_chat_csa_admin_users_username'")
 
 
-class _FakePostgresState:
+class _FakeMySQLState:
     def __init__(self) -> None:
-        self.schema_sql: list[str] = []
+        self.queries: list[str] = []
         self.users: dict[str, dict[str, Any]] = {}
         self.audit_logs: list[dict[str, Any]] = []
         self.audit_seq = 0
+        self.audit_available = True
 
 
 class _FakeCursor:
-    def __init__(self, state: _FakePostgresState) -> None:
+    def __init__(self, state: _FakeMySQLState) -> None:
         self._state = state
         self._rows: list[dict[str, Any]] = []
+        self.rowcount = -1
+        self.lastrowid = 0
 
     def __enter__(self) -> _FakeCursor:
         return self
@@ -103,10 +124,14 @@ class _FakeCursor:
     def execute(self, query: str, params: tuple[Any, ...] = ()) -> None:
         sql = " ".join(query.strip().split())
         self._rows = []
+        self.rowcount = -1
+        self.lastrowid = 0
+        self._state.queries.append(sql)
 
-        if sql.startswith("CREATE TABLE IF NOT EXISTS") or sql.startswith("CREATE INDEX IF NOT EXISTS"):
-            self._state.schema_sql.append(sql)
-            return
+        assert not sql.startswith("CREATE TABLE"), "A aplicação não deve criar tabelas em runtime"
+
+        if "chat_csa_audit_logs" in sql and not self._state.audit_available:
+            raise RuntimeError("chat_csa_audit_logs não existe")
 
         if sql.startswith("INSERT INTO chat_csa_admin_users"):
             uid, username, password_hash, role, created_by = params
@@ -126,19 +151,21 @@ class _FakeCursor:
                 "created_by": created_by,
             }
             self._state.users[uid] = row
-            self._rows = [dict(row)]
+            self.rowcount = 1
             return
 
         if sql.startswith("SELECT") and "FROM chat_csa_admin_users" in sql and "WHERE username = %s" in sql:
             username = params[0]
             match = next((dict(u) for u in self._state.users.values() if u["username"] == username), None)
             self._rows = [match] if match else []
+            self.rowcount = len(self._rows)
             return
 
         if sql.startswith("SELECT") and "FROM chat_csa_admin_users" in sql and "WHERE id = %s" in sql:
             uid = params[0]
             match = self._state.users.get(uid)
             self._rows = [dict(match)] if match else []
+            self.rowcount = len(self._rows)
             return
 
         if sql.startswith("SELECT") and "FROM chat_csa_admin_users" in sql and "ORDER BY" in sql:
@@ -149,13 +176,14 @@ class _FakeCursor:
                     key=lambda item: (item["created_at"], item["username"]),
                 )
             ]
+            self.rowcount = len(self._rows)
             return
 
         if sql.startswith("UPDATE chat_csa_admin_users"):
             new_username, new_hash, new_role, new_active, new_ver, uid = params
             target = self._state.users.get(uid)
             if not target or target["is_superadmin"]:
-                self._rows = []
+                self.rowcount = 0
                 return
             if any(u["username"] == new_username and u["id"] != uid for u in self._state.users.values()):
                 raise _FakeUniqueViolation("duplicate key value violates unique constraint")
@@ -169,17 +197,17 @@ class _FakeCursor:
                     "updated_at": datetime.now(timezone.utc),
                 }
             )
-            self._rows = [dict(target)]
+            self.rowcount = 1
             return
 
         if sql.startswith("DELETE FROM chat_csa_admin_users"):
             uid = params[0]
             target = self._state.users.get(uid)
             if not target or target["is_superadmin"]:
-                self._rows = []
+                self.rowcount = 0
                 return
             del self._state.users[uid]
-            self._rows = [{"id": target["id"], "username": target["username"], "role": target["role"]}]
+            self.rowcount = 1
             return
 
         if sql.startswith("INSERT INTO chat_csa_audit_logs"):
@@ -197,7 +225,15 @@ class _FakeCursor:
                 "created_at": datetime.now(timezone.utc),
             }
             self._state.audit_logs.append(row)
-            self._rows = [dict(row)]
+            self.rowcount = 1
+            self.lastrowid = row["id"]
+            return
+
+        if "FROM chat_csa_audit_logs" in sql and "WHERE id = %s" in sql:
+            event_id = params[0]
+            match = next((entry for entry in self._state.audit_logs if entry["id"] == event_id), None)
+            self._rows = [dict(match)] if match else []
+            self.rowcount = len(self._rows)
             return
 
         if "FROM chat_csa_audit_logs" in sql:
@@ -225,6 +261,7 @@ class _FakeCursor:
                 and (not resource_filter or entry["resource_type"] == resource_filter)
             ]
             self._rows = filtered[offset : offset + limit]
+            self.rowcount = len(self._rows)
             return
 
         raise AssertionError(f"SQL não esperado no simulador: {sql}")
@@ -237,10 +274,11 @@ class _FakeCursor:
 
 
 class _FakeConnection:
-    def __init__(self, state: _FakePostgresState) -> None:
+    def __init__(self, state: _FakeMySQLState) -> None:
         self._state = state
         self.committed = False
         self.closed = False
+        self.rolled_back = False
 
     def cursor(self) -> _FakeCursor:
         return _FakeCursor(self._state)
@@ -249,7 +287,7 @@ class _FakeConnection:
         self.committed = True
 
     def rollback(self) -> None:
-        return None
+        self.rolled_back = True
 
     def close(self) -> None:
         self.closed = True
@@ -501,81 +539,180 @@ def test_audit_records_file_upload_delete_and_user_operations_with_author(tmp_pa
 
 
 # ---------------------------------------------------------------------------
-# 3. Isolamento da env var, SQL idempotente, PostgreSQL e fallback gracioso
+# 3. Configuração MySQL, SQL idempotente, persistência e fallback gracioso
 # ---------------------------------------------------------------------------
 
 
-def test_database_config_uses_exclusively_chat_csa_database_url(monkeypatch):
+def test_database_config_uses_exclusively_mysql_env_and_validates_missing_values(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://outro-projeto:segredo@localhost:5432/outro")
-    monkeypatch.delenv("CHAT_CSA_DATABASE_URL", raising=False)
+    monkeypatch.setenv("CHAT_CSA_DATABASE_URL", "postgresql://csa:segredo@localhost:5432/csa")
     assert db.is_database_configured() is False
 
-    monkeypatch.setenv("CHAT_CSA_DATABASE_URL", "postgresql://csa:segredo@localhost:5432/csa")
+    monkeypatch.setenv("MYSQL_HOST", "mysql.teste.local")
+    assert db.is_database_configured() is False
+    with pytest.raises(db.DatabaseUnavailableError, match="MYSQL_PORT"):
+        db._get_settings()
+
+    _set_mysql_env(monkeypatch)
     assert db.is_database_configured() is True
+    settings = db._get_settings()
+    assert settings.host == "mysql.teste.local"
+    assert settings.port == 3306
+
+    monkeypatch.setenv("MYSQL_PORT", "porta-invalida")
+    with pytest.raises(db.DatabaseUnavailableError, match="MYSQL_PORT"):
+        db._get_settings()
 
 
-def test_sql_migration_file_is_isolated_and_idempotent():
-    sql_path = Path(__file__).resolve().parents[1] / "sql" / "001_chat_csa_admin_audit.sql"
-    content = sql_path.read_text(encoding="utf-8")
+def test_mysql_migration_files_are_isolated_and_idempotent():
+    sql_dir = Path(__file__).resolve().parents[1] / "sql"
+    expected_tables = {
+        "002_chat_csa_admin_users_mysql.sql": "chat_csa_admin_users",
+        "003_chat_csa_audit_logs_mysql.sql": "chat_csa_audit_logs",
+    }
 
-    assert "CREATE TABLE IF NOT EXISTS chat_csa_admin_users" in content
-    assert "CREATE TABLE IF NOT EXISTS chat_csa_audit_logs" in content
-    assert "DROP TABLE" not in content.upper()
-    assert "ALTER TABLE" not in content.upper()
+    for filename, table in expected_tables.items():
+        content = (sql_dir / filename).read_text(encoding="utf-8")
+        assert f"CREATE TABLE IF NOT EXISTS {table}" in content
+        assert "DROP TABLE" not in content.upper()
+        assert "ALTER TABLE" not in content.upper()
+        assert not any(line.lstrip().upper().startswith("INSERT INTO") for line in content.splitlines())
 
 
-def test_postgres_persistence_flow_survives_reconfiguration(tmp_path: Path, monkeypatch):
+def test_mysql_persistence_flow_survives_reconfiguration(tmp_path: Path, monkeypatch):
     _setup_local_kb(tmp_path)
-    fake_state = _FakePostgresState()
-    monkeypatch.setenv("CHAT_CSA_DATABASE_URL", "postgresql://usuario:senha-ficticia@localhost:5432/csa_test")
-    monkeypatch.setattr(db, "_open_connection", lambda dsn: _FakeConnection(fake_state))
+    fake_state = _FakeMySQLState()
+    _set_mysql_env(monkeypatch)
+    monkeypatch.setattr(db, "_open_connection", lambda settings: _FakeConnection(fake_state))
 
     client = TestClient(create_app(".consumer"))
     super_headers = _auth_headers(client, "admin-teste", "senha-ficticia-de-teste")
 
-    # Cria usuário secundário no PostgreSQL
-    created = client.post(
-        "/admin/users",
-        json={"username": "editor-pg", "password": "senha-editor-pg-01", "role": "editor"},
-        headers=super_headers,
-    )
+    # Cria usuário secundário sem RETURNING e rejeita duplicidade MySQL 1062.
+    payload = {"username": "editor-mysql", "password": "senha-editor-mysql-01", "role": "editor"}
+    created = client.post("/admin/users", json=payload, headers=super_headers)
     assert created.status_code == 200
     uid = created.json()["id"]
     assert uid in fake_state.users
     assert fake_state.users[uid]["password_hash"].startswith("scrypt$")
-    assert any("CREATE TABLE IF NOT EXISTS chat_csa_admin_users" in stmt for stmt in fake_state.schema_sql)
-    assert any("CREATE TABLE IF NOT EXISTS chat_csa_audit_logs" in stmt for stmt in fake_state.schema_sql)
+    assert client.post("/admin/users", json=payload, headers=super_headers).status_code == 400
+    assert len(fake_state.users) == 1
 
-    # Simula reinicialização / nova instância serverless: usuário persiste no PostgreSQL!
+    # Atualização também funciona sem RETURNING e incrementa a versão da sessão.
+    updated = client.put(
+        f"/admin/users/{uid}",
+        json={"username": "editor-mysql-2", "password": "nova-senha-editor-02", "role": "editor"},
+        headers=super_headers,
+    )
+    assert updated.status_code == 200
+    assert updated.json()["username"] == "editor-mysql-2"
+    assert fake_state.users[uid]["token_version"] == 2
+
+    # Simula reinicialização / nova instância serverless: o usuário persiste no MySQL.
     auth_store.configure_from_env()
-    editor_headers = _auth_headers(client, "editor-pg", "senha-editor-pg-01")
+    editor_headers = _auth_headers(client, "editor-mysql-2", "nova-senha-editor-02")
     assert client.get("/auth/me", headers=editor_headers).status_code == 200
 
-    # Exclusão de arquivo pelo usuário persistido grava auditoria no PostgreSQL
+    # Exclusão de arquivo grava JSON e recupera o evento pelo lastrowid.
     del_res = client.delete("/kb/file?path=editais/edital1.md", headers=editor_headers)
     assert del_res.status_code == 200
 
     audit_res = client.get("/admin/audit", headers=super_headers)
     assert audit_res.status_code == 200
-    assert audit_res.json()["storage"] == "postgres"
+    assert audit_res.json()["storage"] == "mysql"
     assert any(
         entry["action"] == "kb.file.delete"
-        and entry["username"] == "editor-pg"
+        and entry["username"] == "editor-mysql-2"
         and entry["resource_id"] == "editais/edital1.md"
         for entry in audit_res.json()["logs"]
     )
+    assert any("VALUES (%s, %s, %s, %s, %s, %s, %s, UTC_TIMESTAMP(6))" in query for query in fake_state.queries)
+    assert not any("CAST(%s AS JSON)" in query for query in fake_state.queries)
+    assert any("UTC_TIMESTAMP(6)" in query for query in fake_state.queries)
+    assert not any(query.startswith("CREATE TABLE") for query in fake_state.queries)
 
-    # Remoção de usuário remove do PostgreSQL
+    # Remoção sem RETURNING apaga o registro persistido.
     assert client.delete(f"/admin/users/{uid}", headers=super_headers).status_code == 200
     assert uid not in fake_state.users
 
 
-def test_graceful_fallback_when_postgres_is_unavailable(tmp_path: Path, monkeypatch, caplog):
+def test_missing_audit_table_does_not_break_user_management(tmp_path: Path, monkeypatch):
     _setup_local_kb(tmp_path)
-    secret_dsn = "postgresql://usuario:super-segredo-ficticio@127.0.0.1:1/inexistente"
-    monkeypatch.setenv("CHAT_CSA_DATABASE_URL", secret_dsn)
+    fake_state = _FakeMySQLState()
+    fake_state.audit_available = False
+    _set_mysql_env(monkeypatch)
+    monkeypatch.setattr(db, "_open_connection", lambda settings: _FakeConnection(fake_state))
 
-    def _failing_connect(_dsn: str) -> Any:
+    client = TestClient(create_app(".consumer"))
+    super_headers = _auth_headers(client, "admin-teste", "senha-ficticia-de-teste")
+    created = client.post(
+        "/admin/users",
+        json={"username": "editor-sem-auditoria", "password": "senha-editor-teste-01", "role": "editor"},
+        headers=super_headers,
+    )
+    assert created.status_code == 200
+    assert created.json()["id"] in fake_state.users
+
+    assert client.delete("/kb/file?path=editais/edital1.md", headers=super_headers).status_code == 200
+    audit_res = client.get("/admin/audit", headers=super_headers)
+    assert audit_res.status_code == 200
+    assert audit_res.json()["storage"] == "memory_fallback"
+    assert any(entry["action"] == "kb.file.delete" for entry in audit_res.json()["logs"])
+
+
+def test_mysql_naive_datetime_is_interpreted_as_utc():
+    row = {
+        "id": 1,
+        "user_id": "env-admin",
+        "username": "admin-teste",
+        "user_role": "admin",
+        "action": "user.create",
+        "resource_type": "user",
+        "resource_id": "id-teste",
+        "details": "{}",
+        "created_at": datetime(2026, 1, 2, 3, 4, 5),
+    }
+    assert audit_store._normalize_row(row)["timestamp"] == "2026-01-02T03:04:05+00:00"
+
+
+def test_open_connection_sets_timeouts_and_optional_verified_tls(monkeypatch):
+    _set_mysql_env(monkeypatch)
+    monkeypatch.setenv("MYSQL_SSL_CA", "/caminho/ficticio/ca.pem")
+    captured: dict[str, Any] = {}
+
+    def _connect(**options: Any) -> object:
+        captured.update(options)
+        return object()
+
+    monkeypatch.setattr("pymysql.connect", _connect)
+    assert db._open_connection(db._get_settings()) is not None
+    assert captured["connect_timeout"] == 3
+    assert captured["read_timeout"] == 10
+    assert captured["write_timeout"] == 10
+    assert captured["ssl_ca"] == "/caminho/ficticio/ca.pem"
+    assert captured["ssl_verify_cert"] is True
+    assert captured["ssl_verify_identity"] is True
+
+
+def test_operational_error_during_query_rolls_back_and_closes(monkeypatch):
+    _set_mysql_env(monkeypatch)
+    connection = _FakeConnection(_FakeMySQLState())
+    monkeypatch.setattr(db, "_open_connection", lambda settings: connection)
+
+    with pytest.raises(db.DatabaseUnavailableError):
+        with db.get_connection():
+            raise OperationalError(2006, "MySQL server has gone away")
+
+    assert connection.rolled_back is True
+    assert connection.closed is True
+
+
+def test_graceful_fallback_when_mysql_is_unavailable(tmp_path: Path, monkeypatch, caplog):
+    _setup_local_kb(tmp_path)
+    _set_mysql_env(monkeypatch)
+    monkeypatch.setenv("MYSQL_PASSWORD", "super-segredo-ficticio")
+
+    def _failing_connect(_settings: Any) -> Any:
         raise ConnectionRefusedError("connection refused")
 
     monkeypatch.setattr(db, "_open_connection", _failing_connect)
@@ -583,14 +720,14 @@ def test_graceful_fallback_when_postgres_is_unavailable(tmp_path: Path, monkeypa
     with caplog.at_level(logging.WARNING):
         client = TestClient(create_app(".consumer"))
 
-        # Superusuário continua autenticando mesmo com PostgreSQL fora do ar
+        # Superusuário continua autenticando mesmo com MySQL fora do ar.
         super_headers = _auth_headers(client, "admin-teste", "senha-ficticia-de-teste")
 
-        # Operação de arquivo não quebra e registra auditoria no fallback
+        # Operação de arquivo não quebra e registra auditoria no fallback.
         del_res = client.delete("/kb/file?path=editais/edital1.md", headers=super_headers)
         assert del_res.status_code == 200
 
-        # Consulta de auditoria degrada graciosamente para memória
+        # Consulta de auditoria degrada graciosamente para memória.
         audit_res = client.get("/admin/audit", headers=super_headers)
         assert audit_res.status_code == 200
         assert audit_res.json()["storage"] == "memory_fallback"
@@ -599,10 +736,10 @@ def test_graceful_fallback_when_postgres_is_unavailable(tmp_path: Path, monkeypa
             for entry in audit_res.json()["logs"]
         )
 
-        # Gestão de usuários degrada sem derrubar o painel (500)
+        # Gestão de usuários degrada sem derrubar o painel.
         listed = client.get("/admin/users", headers=super_headers)
         assert listed.status_code == 200
         assert any(u["username"] == "admin-teste" for u in listed.json())
 
-    # Nenhum segredo/DSN deve aparecer nos logs
+    # Nenhuma senha deve aparecer nos logs.
     assert "super-segredo-ficticio" not in caplog.text
