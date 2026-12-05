@@ -424,7 +424,7 @@ O deploy é automatizado via **GitHub Actions + Vercel CLI** (sem necessidade de
 
 ### Variáveis de Ambiente e Handover
 
-As variáveis de runtime do backend (`LLM_*`, `KB_*`, `CHAT_CSA_ADMIN_*`, `CHAT_CSA_AUTH_*` e `CHAT_CSA_CORS_ORIGINS`) e do frontend (`VITE_CONSUMER_URL`) são gerenciadas nativamente nas configurações de cada projeto na Vercel (*Settings → Environment Variables*), eliminando scripts customizados de sincronização.
+As variáveis de runtime do backend (`LLM_*`, `KB_*`, `CHAT_CSA_ADMIN_*`, `CHAT_CSA_AUTH_*`, `MYSQL_*` e `CHAT_CSA_CORS_ORIGINS`) e do frontend (`VITE_CONSUMER_URL`) são gerenciadas nativamente nas configurações de cada projeto na Vercel (*Settings → Environment Variables*), eliminando scripts customizados de sincronização.
 
 - Guia completo de deploy: [docs/deploy.md](docs/deploy.md)
 - Checklist de handover em 5 passos para a instituição/cliente: [docs/handover.md](docs/handover.md)

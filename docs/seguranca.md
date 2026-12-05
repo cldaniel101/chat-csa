@@ -32,7 +32,7 @@ O código recusa senhas com menos de 12 caracteres (`_PASSWORD_MIN_LENGTH` em `s
 
 Os tokens de sessão são assinados com HMAC-SHA256, incluem expiração e só são aceitos no formato `Authorization: Bearer <token>`. Alterar um usuário invalida as sessões anteriores desse usuário. O login aplica limite de cinco falhas por cliente em uma janela de cinco minutos.
 
-O administrador principal é recriado a partir do ambiente em cada instância e não pode ser alterado ou excluído pela API. Usuários adicionais do CRUD são voláteis; para uma instalação com múltiplos administradores persistentes, deve-se adotar um provedor de identidade ou banco compartilhado.
+O administrador principal é recriado a partir do ambiente em cada instância e não pode ser alterado ou excluído pela API. Usuários adicionais e auditoria persistem no MySQL quando todas as variáveis `MYSQL_*` estão configuradas. Se o banco estiver ausente ou indisponível, o fallback em memória é temporário e não sincroniza instâncias serverless.
 
 ## Base de conhecimento
 
@@ -59,7 +59,8 @@ A API não habilita credenciais CORS, restringe métodos e headers e adiciona `X
 ## Riscos remanescentes
 
 - O limite de tentativas vive em memória e deve ser complementado por rate limiting no gateway para múltiplas instâncias.
-- Usuários adicionais criados pela API não persistem em ambiente serverless.
+- O fallback em memória de usuários e auditoria não persiste nem sincroniza instâncias serverless; configure o MySQL para persistência real.
+- O servidor atual negocia `caching_sha2_password`, mas não oferece TLS e a conexão atual trafega sem criptografia. O servidor MySQL deve restringir acesso por rede e habilitar TLS; depois disso, configure `MYSQL_SSL_CA` no backend para exigir e validar o certificado. Credenciais que tenham circulado fora de um gerenciador de segredos devem ser trocadas.
 - `/docs` e `/openapi.json` continuam públicos.
 - A conversão de uploads pode enviar o conteúdo ao provedor de LLM configurado.
 

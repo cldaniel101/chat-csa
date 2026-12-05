@@ -47,12 +47,16 @@ Cadastre para os ambientes **Production** e **Preview**:
 - `CHAT_CSA_ADMIN_PASSWORD_HASH`: hash gerado localmente com `uv run python scripts/hash_admin_password.py` (o código exige senha com **no mínimo 12 caracteres**)
 - `CHAT_CSA_AUTH_SECRET`: segredo aleatório de sessão com no mínimo 32 bytes
 - `CHAT_CSA_AUTH_SESSION_TTL`: `28800` (8 horas)
+- `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DATABASE`, `MYSQL_USER` e `MYSQL_PASSWORD`: conexão do painel com o MySQL; todas são obrigatórias para ativar a persistência
+- `MYSQL_CONNECT_TIMEOUT` (opcional): timeout de conexão em segundos, padrão `3`
+- `MYSQL_QUERY_TIMEOUT` (opcional): timeout de leitura/escrita em segundos, padrão `10`
+- `MYSQL_SSL_CA` (recomendado quando o servidor oferecer TLS): caminho do CA; ativa validação de certificado e hostname
 - `CHAT_CSA_CORS_ORIGINS`: domínio do frontend do respectivo ambiente, sem barra final
 - `CHAT_CSA_UNANSWERED_SECRET` (opcional): chave das perguntas sem resposta, mínimo de 32 bytes; sem ela o módulo usa `CHAT_CSA_AUTH_SECRET`
 
 Exemplo de `CHAT_CSA_CORS_ORIGINS` por ambiente: `https://chat-csa-web-development.vercel.app` em Preview e `https://chat-csa-web.vercel.app` em Production. O valor é uma lista separada por vírgula; inclua a origem oficial do CSA quando o widget for integrado a ela.
 
-As variáveis administrativas existem somente no projeto da API. Nunca crie equivalentes com prefixo `VITE_`.
+As variáveis administrativas e do MySQL existem somente no projeto da API. Nunca crie equivalentes com prefixo `VITE_`. O schema é aplicado manualmente conforme `sql/README.md`; a aplicação não cria tabelas e o usuário do banco não precisa do privilégio `CREATE`.
 
 #### B. No projeto `chat-csa-web`:
 Cadastre as variáveis do Vite:

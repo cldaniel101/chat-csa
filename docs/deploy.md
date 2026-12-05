@@ -93,6 +93,7 @@ Diferente da arquitetura antiga, variáveis de runtime do backend (`LLM_*`, `KB_
 - **Modelos e Provedores:** `LLM_PROVIDER=openrouter`, `LLM_MODEL` (id `:free` ou `openrouter/free`), `OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL` (opcional), `LLM_MAX_TOKENS`, `LLM_TIMEOUT_S`, `LLM_MAX_RETRIES`, `OPENAI_API_KEY` (só se trocar para OpenAI puro).
 - **Base de Conhecimento:** `KB_BACKEND=github`, `KB_REPO=cldaniel101/chat-csa`, `KB_BRANCH=data`, `KB_ROOT` vazio (o `index.md` está na raiz do branch), `KB_TOKEN`, `KB_WRITE_TOKEN`, `KB_CACHE_TTL`.
 - **Painel administrativo:** `CHAT_CSA_ADMIN_USERNAME`, `CHAT_CSA_ADMIN_PASSWORD_HASH`, `CHAT_CSA_AUTH_SECRET`, `CHAT_CSA_AUTH_SESSION_TTL` e `CHAT_CSA_CORS_ORIGINS`. Gere o hash com `uv run python scripts/hash_admin_password.py`; não use prefixo `VITE_` para credenciais.
+- **MySQL do painel:** `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_DATABASE`, `MYSQL_USER` e `MYSQL_PASSWORD` em Production e Preview, somente no projeto da API. O schema é provisionado conforme `sql/README.md`; a função não cria tabelas. Sem a tabela de auditoria, usuários persistem normalmente e somente os logs usam o fallback em memória.
 - **Perguntas sem resposta:** `CHAT_CSA_UNANSWERED_SECRET` (opcional, mínimo de 32 bytes). Sem ela, o módulo usa `CHAT_CSA_AUTH_SECRET` como chave.
 - `CHAT_CSA_CORS_ORIGINS` aceita lista separada por vírgula e deve ser definida **por ambiente**: em Preview, a URL estável do frontend de preview; em Production, o domínio de produção. Origens fora da lista recebem `400` no preflight.
 

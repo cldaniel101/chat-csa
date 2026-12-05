@@ -64,7 +64,7 @@ O provedor do modelo é o **OpenRouter** (`agent/factory.py`). As rotas desta se
 
 Não existe credencial padrão. O administrador principal é configurado por `CHAT_CSA_ADMIN_USERNAME`, `CHAT_CSA_ADMIN_PASSWORD_HASH` e `CHAT_CSA_AUTH_SECRET`; sem as três variáveis, o login e as rotas administrativas falham de forma fechada. O hash da senha pode ser gerado com `uv run python scripts/hash_admin_password.py`.
 
-A auth protege o CRUD de usuários (`/admin/users`) e a base (`/kb/*`). No frontend, o painel fica em `/admin`; a raiz `/` contém somente o chat público. Usuários adicionais do CRUD vivem em memória, enquanto o administrador principal é recriado do ambiente em cada instância.
+A auth protege o CRUD de usuários (`/admin/users`) e a base (`/kb/*`). No frontend, o painel fica em `/admin`; a raiz `/` contém somente o chat público. Com as cinco variáveis `MYSQL_*` configuradas, usuários adicionais e eventos de auditoria persistem no MySQL; sem banco ou durante indisponibilidade, usam fallback em memória. O administrador principal sempre é recriado do ambiente em cada instância. A consulta de auditoria informa o armazenamento em `storage`: `mysql` ou `memory_fallback`.
 
 ## Base de conhecimento (`/kb/*`)
 
