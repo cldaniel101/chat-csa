@@ -1,4 +1,4 @@
-.PHONY: help install dev run run-consumer prompt-consumer lint format test docker-build docker-run docker-run-consumer docker-run-both clean frontend-install frontend-dev frontend-build deploy-api deploy-frontend deploy-preview-api deploy-preview-frontend
+.PHONY: help install dev run run-consumer prompt-consumer lint format test check-load-db docker-build docker-run docker-run-consumer docker-run-both clean frontend-install frontend-dev frontend-build deploy-api deploy-frontend deploy-preview-api deploy-preview-frontend
 
 # Usa uv se disponível; senão, cai para pip
 UV ?= uv
@@ -36,6 +36,9 @@ format: ## Formata (ruff)
 
 test: ## Roda os testes
 	$(UV) run pytest -v
+
+check-load-db: ## Verifica MySQL, saúde do site e carga condicional do agente
+	$(UV) run python scripts/health_load_check.py
 
 docker-build: ## Constrói a imagem Docker (sem precisar de uv dentro)
 	docker build -t chat-csa:latest .
