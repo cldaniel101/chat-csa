@@ -85,6 +85,22 @@ make test     # uv run pytest -v   (detalhes em testes.md)
 make clean    # remove .venv, caches e frontend/dist
 ```
 
+## Verificação MySQL, site e agente
+
+A suíte `scripts/health_load_check.py` usa as dependências já instaladas (`PyMySQL`, `httpx` e `python-dotenv`) e sempre tenta o MySQL primeiro. Configure as credenciais **somente no `.env` local da raiz** (arquivo ignorado pelo Git), nas variáveis `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD` e `MYSQL_DATABASE`. O `.env.example` mantém esses cinco campos sem valores. `MYSQL_EXPECTED_TABLES` define, em lista separada por vírgulas, as tabelas críticas cujas linhas serão contadas; o script também lista todas as tabelas do schema e alerta se não houver tabelas ou se uma crítica estiver vazia.
+
+```bash
+cp .env.example .env       # se ainda não existir; preencha MySQL apenas neste .env
+uv sync --group dev
+# Defina SITE_BASE_URL e, opcionalmente, SITE_HEALTH_ENDPOINTS (ex.: /,/health).
+# Para testar um agente, defina AGENT_BASE_URL; AGENT_ENABLED=0 o desativa sem probe.
+make check-load-db
+```
+
+O relatório sai em três blocos: `[1] Banco MySQL`, `[2] Saúde do Site` e `[3] Agente de IA`. A checagem do site roda independentemente do banco e do agente, com 3 requisições por padrão (`SITE_ITERATIONS`, máximo 20), timeout limitado e métricas HTTP/latência média/p95. O agente só recebe carga se `AGENT_ENABLED` estiver ativo e o probe configurado responder HTTP 200 com `status: ok`; resposta 404/503, conexão recusada ou configuração desabilitada gera `AGENTE: INATIVO / PULADO`, sem falha crítica nem prompt. O modo `smoke` usa 1 usuário virtual e 2 requisições; `light` usa 2 usuários e 8 iterações por padrão. Os limites rígidos são 5 usuários, 50 iterações e 128 tokens. `LOAD_VUS`, `LOAD_ITERATIONS`, `LOAD_DELAY_SECONDS`, `LOAD_RAMP_UP_SECONDS`, `LOAD_TIMEOUT_SECONDS` e `LOAD_MAX_TOKENS` podem ser ajustados no `.env` ou por opções CLI. A etapa MySQL é somente leitura (`SELECT 1`, catálogo e `COUNT(*)` nas tabelas esperadas); contagens exatas podem custar mais em tabelas grandes, então mantenha a lista crítica curta.
+
+Para salvar um relatório sem credenciais, defina `LOAD_REPORT_JSON=logs/health-load.json`. No CI, injete as variáveis MySQL como secrets do job; não coloque valores reais no `.env.example` nem nos logs. Também há opções CLI como `--site-url`, `--site-endpoints` e `--agent-base-url`.
+
 ## Alternativa sem uv: Docker
 
 O `Dockerfile` da raiz instala o pacote com `pip install .` e já inclui `poppler-utils` (necessário para extrair texto de PDFs). O caminho sem uv é `make docker-build` + `make docker-run` (consumer) ou `make docker-run-both` (compose). Detalhes de deploy em [deploy.md](./deploy.md).
